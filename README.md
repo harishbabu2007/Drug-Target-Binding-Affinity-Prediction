@@ -6,8 +6,7 @@ amino acid sequence and outputs one number, the predicted KIBA binding affinity
 score.
 
 The code is split into small scripts so each part of the pipeline can be read
-and run on its own. The model architecture and the KIBA data preparation match
-the original DTBA project.
+and run on its own.
 
 ## How it works
 
