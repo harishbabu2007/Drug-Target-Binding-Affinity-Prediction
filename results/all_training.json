@@ -1,0 +1,5 @@
+{
+  "fold": "all",
+  "epochs": 100,
+  "final_train_loss": 0.5206348737710941
+}
