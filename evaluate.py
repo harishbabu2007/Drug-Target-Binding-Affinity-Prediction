@@ -1,92 +1,90 @@
+# Evaluate a saved checkpoint on the fixed KIBA test fold.
+# Run: python evaluate.py --fold 0     (a cross validation fold)
+#      python evaluate.py --fold all   (the model trained on all training folds)
+
+import argparse
+import csv
+import json
+
 import torch
-import numpy as np
-from sklearn.metrics import r2_score
-from tqdm import tqdm
+from torch_geometric.loader import DataLoader
+
+from data import KibaDataset
+from metrics import get_metrics
 from model import MainNetwork
-from preprocessing.dataset import ProteinLigandDataset
-from torch_geometric.data import DataLoader
+from settings import (
+    CHECKPOINT_DIR,
+    EDGE_DIM,
+    EVAL_BATCH_SIZE,
+    FEATURE_SIZE,
+    RESULTS_DIR,
+)
+from train import evaluate_model
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-
-def evaluate_model(
-    model_path="saved_models/best_model.pth",
-    batch_size=256,
-    threshold=0.5  # for optional accuracy
-):
-    # Load datasets
-    train_dataset = ProteinLigandDataset(
-        root="data", filename="dtba_train_dataset.csv"
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--fold", default="0", help="fold number 0-4, or 'all' for the full model"
     )
-    test_dataset = ProteinLigandDataset(
-        root="data", filename="dtba_test_dataset.csv", test=True
+    args = parser.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    if args.fold == "all":
+        name = "all"
+        checkpoint_file = CHECKPOINT_DIR / "all" / "model.pt"
+    else:
+        name = f"fold_{args.fold}"
+        checkpoint_file = CHECKPOINT_DIR / name / "best.pt"
+
+    checkpoint = torch.load(checkpoint_file, map_location=device, weights_only=True)
+
+    model = MainNetwork(FEATURE_SIZE, EDGE_DIM).to(device)
+    model.load_state_dict(checkpoint["model_state_dict"])
+
+    test_data = KibaDataset("test")
+    test_loader = DataLoader(
+        test_data, batch_size=EVAL_BATCH_SIZE, shuffle=False
     )
 
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+    y_true, y_pred = evaluate_model(model, test_loader, device)
+    metrics = get_metrics(y_true, y_pred)
 
-    # Load model
-    model = MainNetwork(
-        feature_size=train_dataset[0].x.shape[1],
-        edge_dim=train_dataset[0].edge_attr.shape[1]
-    ).to(device)
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
-    model.load_state_dict(torch.load(model_path, map_location=device))
-    model.eval()
+    metrics_file = RESULTS_DIR / f"{name}_test_metrics.json"
+    with open(metrics_file, "w") as f:
+        json.dump(metrics, f, indent=2)
 
-    loss_fn = torch.nn.MSELoss()
+    predictions_file = RESULTS_DIR / f"{name}_test_predictions.csv"
+    with open(predictions_file, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            ["interaction_id", "drug_id", "protein_id", "actual", "predicted", "residual"]
+        )
+        for row, actual, predicted in zip(test_data.rows, y_true, y_pred):
+            writer.writerow(
+                [
+                    row["interaction_id"],
+                    row["drug_id"],
+                    row["protein_id"],
+                    actual,
+                    predicted,
+                    actual - predicted,
+                ]
+            )
 
-    def run_eval(loader, name):
-        all_preds = []
-        all_targets = []
-        running_loss = 0.0
-
-        with torch.no_grad():
-            for batch in tqdm(loader, desc=f"Evaluating {name}"):
-                batch = batch.to(device)
-
-                p = batch.protein_embedding.to(device)
-                num_graphs = int(batch.batch.max().item()) + 1
-                p = p.view(num_graphs, -1)
-
-                preds = model(
-                    batch.x.float(),
-                    p.float(),
-                    batch.edge_attr.float(),
-                    batch.edge_index,
-                    batch.batch
-                )
-
-                targets = batch.y.view(-1, 1).float()
-
-                loss = loss_fn(preds, targets)
-                running_loss += loss.item()
-
-                all_preds.append(preds.cpu().numpy())
-                all_targets.append(targets.cpu().numpy())
-
-        all_preds = np.vstack(all_preds).flatten()
-        all_targets = np.vstack(all_targets).flatten()
-
-        mse = running_loss / len(loader)
-        rmse = np.sqrt(mse)
-        r2 = r2_score(all_targets, all_preds)
-
-        # Optional threshold accuracy
-        acc = np.mean(np.abs(all_preds - all_targets) < threshold)
-
-        print(f"\n{name} Results:")
-        print(f"  MSE  : {mse:.4f}")
-        print(f"  RMSE : {rmse:.4f}")
-        print(f"  R²   : {r2:.4f}")
-        print(f"  Accuracy (|err|<{threshold}): {acc*100:.2f}%")
-
-        return mse, rmse, r2, acc
-
-    # Run evaluation
-    run_eval(train_loader, "Train")
-    run_eval(test_loader, "Test")
+    print(f"Test samples: {len(y_true)}")
+    print(f"MSE: {metrics['mse']:.4f}")
+    print(f"RMSE: {metrics['rmse']:.4f}")
+    print(f"MAE: {metrics['mae']:.4f}")
+    print(f"R2: {metrics['r2']}")
+    print(f"Pearson: {metrics['pearson']}")
+    print(f"Spearman: {metrics['spearman']}")
+    print("Saved metrics:", metrics_file)
+    print("Saved predictions:", predictions_file)
 
 
 if __name__ == "__main__":
-    evaluate_model()
+    main()
